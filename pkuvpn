@@ -89,7 +89,10 @@ _start() {
 	local pku_pass
 	local openconnect_path
 	local log_file="$HOME/.pkuvpn.log"
-	local input_pid
+	local status_file
+	local token_chunk
+	local input_status
+	local openconnect_status=0
 
 	openconnect_path="$(command -v openconnect)"
 
@@ -118,24 +121,51 @@ _start() {
 	echo "如果提示输入 Token Code，请输入手机号的4-7位"
 	echo "按 Ctrl+C 断开连接"
 	echo ""
-	
-	# Set trap to clean up processes on exit
-	trap 'kill %1 %2 2>/dev/null; return' INT TERM EXIT
-	
-	# Run openconnect in foreground with password and token input
-	(
-		echo "$pku_pass"
-		cat  # Pass through for token input and keep connection alive
-	) | if sudo -n true >/dev/null 2>&1; then
-		sudo -n "$openconnect_path" --protocol=pulse --no-dtls --user "$pku_user" https://vpn.pku.edu.cn 2>&1 | tee "$log_file"
-	else
-		sudo "$openconnect_path" --protocol=pulse --no-dtls --user "$pku_user" https://vpn.pku.edu.cn 2>&1 | tee "$log_file"
-	fi &
-	
-	wait
-	trap - INT TERM EXIT
 
+	# sudoers 只放行 openconnect 和 networksetup，不能用 `sudo -n true` 判断权限。
+	# 提前完成 sudo 认证，避免它与下面的 Token 输入同时抢占终端。
+	if ! sudo -n "$openconnect_path" --version >/dev/null 2>&1; then
+		echo "需要管理员权限启动 VPN，请输入管理员密码："
+		if ! sudo -v; then
+			echo "未获得管理员权限，VPN 启动已取消。"
+			return 1
+		fi
+	fi
+
+	if ! zmodload zsh/system 2>/dev/null; then
+		echo "无法加载 zsh/system 模块，VPN 启动已取消。"
+		return 1
+	fi
+
+	status_file="$(mktemp "${TMPDIR:-/tmp}/pkuvpn-status.XXXXXX")" || {
+		echo "无法创建临时文件，VPN 启动已取消。"
+		return 1
+	}
+	rm -f -- "$status_file"
+
+	# 输入管道必须在前台运行：非交互脚本中的后台任务会从 /dev/null
+	# 读取，导致 openconnect 收到 EOF 而无法接收 Token。
+	# 输入进程在 openconnect 退出后自行结束，避免登录失败时卡住。
+	setopt localoptions pipefail
+	{
+		(
+			printf '%s\n' "$pku_pass"
+			while [[ ! -e "$status_file" ]]; do
+				input_status=0
+				sysread -t 0.2 -i 0 -o 1 -s 1024 token_chunk || input_status=$?
+				# 0 表示已读取并转发输入，4 表示等待超时；其他状态（包括 EOF）退出。
+				(( input_status == 0 || input_status == 4 )) || break
+			done
+		) | {
+			sudo -n "$openconnect_path" --protocol=pulse --no-dtls --user "$pku_user" https://vpn.pku.edu.cn 2>&1 || openconnect_status=$?
+			printf '%s\n' "$openconnect_status" >| "$status_file"
+			exit "$openconnect_status"
+		} | tee "$log_file"
+	} || openconnect_status=$?
+
+	rm -f -- "$status_file"
 	unset pku_pass
+	return "$openconnect_status"
 }
 
 _stop() {
